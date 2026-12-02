@@ -196,6 +196,8 @@
         "rapidApiEpisodesPath": { "type": "string", "maxLength": 200 },
         "rapidApiSourcesPath": { "type": "string", "maxLength": 200 },
         "searchQueryParam": { "type": "string", "maxLength": 64 },
+        "searchHttpMethod": { "type": "string", "enum": ["GET", "POST"] },
+        "searchBodyTemplate": { "type": "string", "maxLength": 1000 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["settingId", "updatedAt"]

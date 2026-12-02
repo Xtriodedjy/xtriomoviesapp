@@ -37,3 +37,53 @@
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* 3D Depth Poster Card perspective & sheen */
+.poster-3d-wrap {
+  perspective: 900px;
+}
+
+.poster-3d-card {
+  transform: rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) translateZ(var(--tz, 0px)) scale(var(--sc, 1));
+  transform-style: preserve-3d;
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease, border-color 220ms ease;
+  will-change: transform;
+}
+
+.group:hover .poster-3d-card,
+.poster-3d-card:hover {
+  --sc: 1.05;
+}
+
+.poster-3d-card.is-tilting {
+  transition: transform 45ms linear, box-shadow 180ms ease, border-color 180ms ease;
+}
+
+.poster-3d-depth {
+  transform: translateZ(26px);
+  transform-style: preserve-3d;
+}
+
+.poster-3d-sheen {
+  background: radial-gradient(
+    circle at var(--sx, 50%) var(--sy, 35%),
+    rgba(255, 255, 255, 0.28) 0%,
+    rgba(229, 9, 20, 0.1) 38%,
+    rgba(0, 0, 0, 0) 70%
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .poster-3d-card,
+  .poster-3d-card.is-tilting {
+    transform: none !important;
+    transition: border-color 150ms ease;
+  }
+  .poster-3d-depth {
+    transform: none !important;
+  }
+  .poster-3d-sheen {
+    display: none;
+  }
+}
+

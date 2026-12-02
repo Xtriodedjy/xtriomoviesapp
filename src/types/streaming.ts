@@ -147,6 +147,8 @@ export interface ApiConfigSettingsDoc {
   rapidApiEpisodesPath?: string;
   rapidApiSourcesPath?: string;
   searchQueryParam?: string;
+  searchHttpMethod?: 'GET' | 'POST';
+  searchBodyTemplate?: string;
   updatedAt?: unknown;
 }
 

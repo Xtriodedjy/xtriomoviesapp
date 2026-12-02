@@ -59,7 +59,7 @@ async function getApiEndpointSettings() {
   return legacy.exists ? legacy.data() : {};
 }
 
-async function callRapidApi(path, queryParams = {}) {
+async function callRapidApi(path, queryParams = {}, options = {}) {
   const key = RAPIDAPI_KEY.value();
   const host = validateHost(RAPIDAPI_HOST.value());
   if (!key) {
@@ -67,18 +67,25 @@ async function callRapidApi(path, queryParams = {}) {
   }
   const safePath = sanitizePath(path);
   const url = new URL(`https://${host}${safePath}`);
-  for (const [k, v] of Object.entries(queryParams)) {
-    if (v !== undefined && v !== null) {
-      url.searchParams.set(k, String(v));
+  const method = options.method === "POST" ? "POST" : "GET";
+  if (method === "GET") {
+    for (const [k, v] of Object.entries(queryParams)) {
+      if (v !== undefined && v !== null) {
+        url.searchParams.set(k, String(v));
+      }
     }
   }
-  const resp = await fetch(url.toString(), {
-    headers: {
-      "x-rapidapi-key": key,
-      "x-rapidapi-host": host,
-      Accept: "application/json",
-    },
-  });
+  const headers = {
+    "x-rapidapi-key": key,
+    "x-rapidapi-host": host,
+    Accept: "application/json",
+  };
+  const init = { method, headers };
+  if (method === "POST" && options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(options.body);
+  }
+  const resp = await fetch(url.toString(), init);
   if (!resp.ok) {
     throw new HttpsError("internal", `RapidAPI provider returned HTTP ${resp.status}`);
   }
@@ -90,10 +97,27 @@ exports.searchMovies = onCall({ secrets: [RAPIDAPI_KEY] }, async (request) => {
   const query = typeof request.data?.query === "string" ? request.data.query.trim() : "";
   if (!query) throw new HttpsError("invalid-argument", "query is required.");
   const cfg = await getApiEndpointSettings();
-  if (!cfg.rapidApiSearchPath) {
-    throw new HttpsError("failed-precondition", "Configure rapidApiSearchPath in settings/apiConfig first.");
+  const host = (cfg.rapidApiHost || RAPIDAPI_HOST.value() || "").toLowerCase();
+  const searchPath =
+    cfg.rapidApiSearchPath || (host === "youtube138.p.rapidapi.com" ? "/search/" : "");
+  if (!searchPath) {
+    throw new HttpsError("failed-precondition", "Configure rapidApiSearchPath in settings/rapidapi_endpoints first.");
   }
-  return callRapidApi(cfg.rapidApiSearchPath, { [cfg.searchQueryParam || "query"]: query });
+  if (cfg.searchHttpMethod === "POST") {
+    const escaped = JSON.stringify(query).slice(1, -1);
+    const tpl = cfg.searchBodyTemplate || `{"q":"{{query}}"}`;
+    const rendered = tpl.split("{{query}}").join(escaped);
+    let body;
+    try {
+      body = JSON.parse(rendered);
+    } catch {
+      throw new HttpsError("invalid-argument", "Invalid searchBodyTemplate JSON.");
+    }
+    return callRapidApi(searchPath, {}, { method: "POST", body });
+  }
+  const paramName =
+    cfg.searchQueryParam || (host === "youtube138.p.rapidapi.com" ? "q" : "query");
+  return callRapidApi(searchPath, { [paramName]: query });
 });
 
 exports.getMovieDetails = onCall({ secrets: [RAPIDAPI_KEY] }, async (request) => {
@@ -102,9 +126,12 @@ exports.getMovieDetails = onCall({ secrets: [RAPIDAPI_KEY] }, async (request) =>
   if (!id) throw new HttpsError("invalid-argument", "id is required.");
   const cfg = await getApiEndpointSettings();
   if (!cfg.rapidApiDetailsPath) {
-    throw new HttpsError("failed-precondition", "Configure rapidApiDetailsPath in settings/apiConfig first.");
+    throw new HttpsError("failed-precondition", "Configure rapidApiDetailsPath in settings/rapidapi_endpoints first.");
   }
-  return callRapidApi(cfg.rapidApiDetailsPath.replace("{id}", encodeURIComponent(id)));
+  if (cfg.rapidApiDetailsPath.includes("{id}")) {
+    return callRapidApi(cfg.rapidApiDetailsPath.replace("{id}", encodeURIComponent(id)));
+  }
+  return callRapidApi(cfg.rapidApiDetailsPath, { id });
 });
 
 exports.getSeriesDetails = onCall({ secrets: [RAPIDAPI_KEY] }, async (request) => {

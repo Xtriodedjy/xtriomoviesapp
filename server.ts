@@ -38,6 +38,8 @@ interface RapidApiEndpointConfig {
   episodesPath: string;
   sourcesPath: string;
   searchQueryParam: string;
+  searchHttpMethod: 'GET' | 'POST';
+  searchBodyTemplate: string;
 }
 
 const runtimeApiConfig: RapidApiEndpointConfig = {
@@ -48,6 +50,8 @@ const runtimeApiConfig: RapidApiEndpointConfig = {
   episodesPath: process.env.RAPIDAPI_EPISODES_PATH || '',
   sourcesPath: process.env.RAPIDAPI_SOURCES_PATH || '',
   searchQueryParam: process.env.RAPIDAPI_SEARCH_PARAM || 'query',
+  searchHttpMethod: process.env.RAPIDAPI_SEARCH_METHOD === 'POST' ? 'POST' : 'GET',
+  searchBodyTemplate: process.env.RAPIDAPI_SEARCH_BODY || '',
 };
 
 interface ApiDiagnosticLog {
@@ -223,38 +227,69 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
   next();
 }
 
-// SSRF-safe validation for RapidAPI Host and Path templates
+// SSRF-safe validation & normalization for RapidAPI Host and Path templates
+function normalizeRapidApiHost(rawHost: string): string {
+  let cleaned = rawHost.trim();
+  if (!cleaned) return '';
+  if (/^https?:\/\//i.test(cleaned)) {
+    try {
+      cleaned = new URL(cleaned).hostname;
+    } catch {
+      cleaned = cleaned.replace(/^https?:\/\//i, '');
+    }
+  }
+  cleaned = cleaned.split('/')[0].split(':')[0].trim().toLowerCase();
+  return cleaned;
+}
+
 function isValidRapidApiHost(host: string): boolean {
-  if (!host || host.length > 253) return false;
-  if (!/^[a-zA-Z0-9.-]+$/.test(host)) return false;
-  const lower = host.toLowerCase();
+  const normalized = normalizeRapidApiHost(host);
+  if (!normalized || normalized.length > 253) return false;
+  if (!/^[a-zA-Z0-9.-]+$/.test(normalized)) return false;
   if (
-    lower === 'localhost' ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal') ||
-    /^\d{1,3}(\.\d{1,3}){3}$/.test(lower)
+    normalized === 'localhost' ||
+    normalized.endsWith('.local') ||
+    normalized.endsWith('.internal') ||
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(normalized)
   ) {
     return false;
   }
-  return lower.includes('.');
+  return normalized.includes('.');
 }
 
 function sanitizeRelativeApiPath(rawPath: string): string | null {
-  const trimmed = rawPath.trim();
-  if (!trimmed.startsWith('/')) return null;
+  let trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      trimmed = `${parsed.pathname}${parsed.search}`;
+    } catch {
+      return null;
+    }
+  }
+  if (!trimmed.startsWith('/')) {
+    trimmed = `/${trimmed}`;
+  }
   if (trimmed.includes('..') || trimmed.includes('@') || trimmed.includes('//') || /\s/.test(trimmed)) {
     return null;
   }
-  if (!/^\/[a-zA-Z0-9/_.\-{}=&?%]+$/.test(trimmed)) return null;
+  if (!/^\/[a-zA-Z0-9/_.\-{}=&?%:]+$/.test(trimmed)) return null;
   return trimmed;
 }
 
 async function resolveEffectiveApiConfig(idToken: string): Promise<RapidApiEndpointConfig> {
   if (!runtimeApiConfig.searchPath || !runtimeApiConfig.rapidApiHost) {
-    const stored = await fetchFirestoreDoc('settings', 'rapidapi_endpoints', idToken);
+    let stored = await fetchFirestoreDoc('settings', 'rapidapi_endpoints', idToken);
+    if (!stored) {
+      stored = await fetchFirestoreDoc('settings', 'apiConfig', idToken);
+    }
     if (stored) {
-      if (!runtimeApiConfig.rapidApiHost && typeof stored.rapidApiHost === 'string' && isValidRapidApiHost(stored.rapidApiHost)) {
-        runtimeApiConfig.rapidApiHost = stored.rapidApiHost;
+      if (!runtimeApiConfig.rapidApiHost && typeof stored.rapidApiHost === 'string') {
+        const host = normalizeRapidApiHost(stored.rapidApiHost);
+        if (isValidRapidApiHost(host)) {
+          runtimeApiConfig.rapidApiHost = host;
+        }
       }
       if (!runtimeApiConfig.searchPath && typeof stored.rapidApiSearchPath === 'string') {
         runtimeApiConfig.searchPath = sanitizeRelativeApiPath(stored.rapidApiSearchPath) || '';
@@ -274,11 +309,30 @@ async function resolveEffectiveApiConfig(idToken: string): Promise<RapidApiEndpo
       if (typeof stored.searchQueryParam === 'string' && /^[a-zA-Z0-9_]{1,40}$/.test(stored.searchQueryParam)) {
         runtimeApiConfig.searchQueryParam = stored.searchQueryParam;
       }
+      if (stored.searchHttpMethod === 'POST' || stored.searchHttpMethod === 'GET') {
+        runtimeApiConfig.searchHttpMethod = stored.searchHttpMethod;
+      }
+      if (typeof stored.searchBodyTemplate === 'string') {
+        runtimeApiConfig.searchBodyTemplate = stored.searchBodyTemplate.slice(0, 1000);
+      }
+    }
+  }
+  const effectiveHost = normalizeRapidApiHost(process.env.RAPIDAPI_HOST?.trim() || runtimeApiConfig.rapidApiHost);
+  if (effectiveHost === 'youtube138.p.rapidapi.com') {
+    if (!runtimeApiConfig.searchPath) {
+      runtimeApiConfig.searchPath = '/search/';
+      runtimeApiConfig.searchQueryParam = 'q';
+      runtimeApiConfig.searchHttpMethod = 'GET';
+    } else if (runtimeApiConfig.searchPath === '/search/' && runtimeApiConfig.searchQueryParam === 'query') {
+      runtimeApiConfig.searchQueryParam = 'q';
+    }
+    if (!runtimeApiConfig.detailsPath) {
+      runtimeApiConfig.detailsPath = '/video/details/?id={id}';
     }
   }
   return {
     ...runtimeApiConfig,
-    rapidApiHost: process.env.RAPIDAPI_HOST?.trim() || runtimeApiConfig.rapidApiHost,
+    rapidApiHost: effectiveHost,
   };
 }
 
@@ -313,17 +367,87 @@ function extractResultArray(rawJson: unknown): Record<string, unknown>[] {
   }
   if (rawJson && typeof rawJson === 'object') {
     const obj = rawJson as Record<string, unknown>;
-    const candidateKeys = ['results', 'shows', 'data', 'titles', 'movies', 'items', 'd', 'Search', 'result'];
+    const candidateKeys = [
+      'results',
+      'contents',
+      'shows',
+      'data',
+      'titles',
+      'movies',
+      'videos',
+      'items',
+      'd',
+      'Search',
+      'result',
+      'edges',
+    ];
     for (const k of candidateKeys) {
       if (Array.isArray(obj[k])) {
         return obj[k] as Record<string, unknown>[];
+      }
+    }
+    // Check 1 nested container level (e.g. { data: { results: [...] } } or { body: { contents: [...] } })
+    const wrapperKeys = ['data', 'body', 'response', 'result', 'results'];
+    for (const wk of wrapperKeys) {
+      const nested = obj[wk];
+      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        const nestedObj = nested as Record<string, unknown>;
+        for (const k of candidateKeys) {
+          if (Array.isArray(nestedObj[k])) {
+            return nestedObj[k] as Record<string, unknown>[];
+          }
+        }
       }
     }
   }
   return [];
 }
 
-function normalizeUpstreamItem(raw: Record<string, unknown>, providerName: string) {
+function unwrapUpstreamRecord(raw: Record<string, unknown>): Record<string, unknown> {
+  if (raw.video && typeof raw.video === 'object') {
+    return raw.video as Record<string, unknown>;
+  }
+  if (raw.show && typeof raw.show === 'object') {
+    return raw.show as Record<string, unknown>;
+  }
+  if (raw.movie && typeof raw.movie === 'object') {
+    return raw.movie as Record<string, unknown>;
+  }
+  if (raw.node && typeof raw.node === 'object') {
+    return raw.node as Record<string, unknown>;
+  }
+  return raw;
+}
+
+function extractTextField(val: unknown): string {
+  if (typeof val === 'string') return val;
+  if (Array.isArray(val)) {
+    return val
+      .map((part) => (typeof part === 'string' ? part : extractTextField((part as Record<string, unknown>)?.text)))
+      .filter(Boolean)
+      .join(' ');
+  }
+  if (val && typeof val === 'object') {
+    const obj = val as Record<string, unknown>;
+    if (typeof obj.text === 'string') return obj.text;
+    if (typeof obj.plainText === 'string') return obj.plainText;
+    if (Array.isArray(obj.runs)) return extractTextField(obj.runs);
+  }
+  return '';
+}
+
+function normalizeUpstreamItem(rawInput: Record<string, unknown>, providerName: string) {
+  // Skip pure YouTube channel / shelf cards when no video/movie/show payload exists
+  if (
+    (rawInput.type === 'channel' || rawInput.type === 'shelf') &&
+    !rawInput.video &&
+    !rawInput.movie &&
+    !rawInput.show
+  ) {
+    return null;
+  }
+
+  const raw = unwrapUpstreamRecord(rawInput);
   const titleObj = raw.titleText as { text?: string } | undefined;
   const title = String(
     raw.title ||
@@ -336,7 +460,15 @@ function normalizeUpstreamItem(raw: Record<string, unknown>, providerName: strin
       'Untitled'
   );
   const id = String(
-    raw.id || raw.imdbId || raw.imdbID || raw.imdb_id || raw.tmdbId || raw.tmdb_id || raw.movieId || ''
+    raw.id ||
+      raw.videoId ||
+      raw.imdbId ||
+      raw.imdbID ||
+      raw.imdb_id ||
+      raw.tmdbId ||
+      raw.tmdb_id ||
+      raw.movieId ||
+      ''
   );
   const posterPath =
     typeof raw.poster_path === 'string'
@@ -353,6 +485,21 @@ function normalizeUpstreamItem(raw: Record<string, unknown>, providerName: strin
   const imageSet = raw.imageSet as
     | { verticalPoster?: { w480?: string; w360?: string }; horizontalBackdrop?: { w1080?: string; w720?: string } }
     | undefined;
+  const thumbObj =
+    raw.thumbnails && !Array.isArray(raw.thumbnails) && typeof raw.thumbnails === 'object'
+      ? (raw.thumbnails as { high?: { url?: string }; medium?: { url?: string }; standard?: { url?: string } })
+      : null;
+  const thumbList = Array.isArray(raw.thumbnails)
+    ? (raw.thumbnails as { url?: string }[])
+    : Array.isArray(raw.thumbnail)
+      ? (raw.thumbnail as { url?: string }[])
+      : [];
+  const bestThumb =
+    (thumbList.length > 0 ? thumbList[thumbList.length - 1]?.url || thumbList[0]?.url || '' : '') ||
+    thumbObj?.high?.url ||
+    thumbObj?.standard?.url ||
+    thumbObj?.medium?.url ||
+    '';
 
   const posterUrl = String(
     raw.posterUrl ||
@@ -364,6 +511,7 @@ function normalizeUpstreamItem(raw: Record<string, unknown>, providerName: strin
       imageSet?.verticalPoster?.w480 ||
       imageSet?.verticalPoster?.w360 ||
       posterPath ||
+      bestThumb ||
       ''
   );
   const backdropUrl = String(
@@ -372,6 +520,7 @@ function normalizeUpstreamItem(raw: Record<string, unknown>, providerName: strin
       imageSet?.horizontalBackdrop?.w1080 ||
       imageSet?.horizontalBackdrop?.w720 ||
       backdropPath ||
+      bestThumb ||
       ''
   );
 
@@ -394,6 +543,7 @@ function normalizeUpstreamItem(raw: Record<string, unknown>, providerName: strin
       raw.releaseDate ||
       releaseYearObj?.year ||
       raw.releaseYear ||
+      raw.publishedTimeText ||
       raw.Year ||
       raw.year ||
       raw.y ||
@@ -414,22 +564,30 @@ function normalizeUpstreamItem(raw: Record<string, unknown>, providerName: strin
     raw.q === 'TV series' ||
     Boolean(raw.first_air_date);
 
+  const durationMinutes =
+    Number(raw.runtime || raw.duration || 0) ||
+    (typeof raw.lengthSeconds === 'number' && raw.lengthSeconds > 0
+      ? Math.max(1, Math.round(raw.lengthSeconds / 60))
+      : 0);
+
+  const description =
+    extractTextField(raw.overview) ||
+    extractTextField(raw.description) ||
+    extractTextField(raw.descriptionSnippet) ||
+    extractTextField(raw.synopsis) ||
+    extractTextField(raw.Plot) ||
+    extractTextField((raw.plot as { plotText?: unknown } | undefined)?.plotText) ||
+    '';
+
   return {
     externalId: id,
     title,
-    description: String(
-      raw.overview ||
-        raw.description ||
-        raw.synopsis ||
-        raw.Plot ||
-        (raw.plot as { plotText?: { plainText?: string } } | undefined)?.plotText?.plainText ||
-        ''
-    ),
+    description,
     posterUrl,
     backdropUrl,
     releaseDate,
     rating: Number(rawRating) || 0,
-    duration: Number(raw.runtime || raw.duration || 0),
+    duration: durationMinutes,
     mediaType: (isSeries ? 'series' : 'movie') as 'movie' | 'series',
     genres,
     provider: providerName,
@@ -481,18 +639,18 @@ async function startServer() {
   app.post('/api/admin/api-config', requireAuth, requireAdmin, (req, res) => {
     const body = req.body as Partial<RapidApiEndpointConfig>;
     if (typeof body.rapidApiHost === 'string') {
-      const trimmedHost = body.rapidApiHost.trim();
-      if (trimmedHost === '') {
+      const normalizedHost = normalizeRapidApiHost(body.rapidApiHost);
+      if (normalizedHost === '') {
         runtimeApiConfig.rapidApiHost = '';
-      } else if (!isValidRapidApiHost(trimmedHost)) {
-        res.status(400).json({ error: 'Invalid RapidAPI hostname. Use a valid domain like example.p.rapidapi.com.' });
+      } else if (!isValidRapidApiHost(normalizedHost)) {
+        res.status(400).json({ error: 'Invalid RapidAPI hostname. Use a valid domain like youtube138.p.rapidapi.com.' });
         return;
       } else {
-        runtimeApiConfig.rapidApiHost = trimmedHost;
+        runtimeApiConfig.rapidApiHost = normalizedHost;
       }
     }
 
-    const fields: (keyof Omit<RapidApiEndpointConfig, 'rapidApiHost' | 'searchQueryParam'>)[] = [
+    const fields: (keyof Omit<RapidApiEndpointConfig, 'rapidApiHost' | 'searchQueryParam' | 'searchHttpMethod' | 'searchBodyTemplate'>)[] = [
       'searchPath',
       'detailsPath',
       'seriesPath',
@@ -501,7 +659,7 @@ async function startServer() {
     ];
     for (const f of fields) {
       if (typeof body[f] === 'string') {
-        if (body[f] === '') {
+        if (body[f]!.trim() === '') {
           runtimeApiConfig[f] = '';
         } else {
           const safe = sanitizeRelativeApiPath(body[f]!);
@@ -513,9 +671,16 @@ async function startServer() {
         }
       }
     }
-    if (typeof body.searchQueryParam === 'string' && /^[a-zA-Z0-9_]{1,40}$/.test(body.searchQueryParam)) {
-      runtimeApiConfig.searchQueryParam = body.searchQueryParam;
+    if (typeof body.searchQueryParam === 'string' && /^[a-zA-Z0-9_]{1,40}$/.test(body.searchQueryParam.trim())) {
+      runtimeApiConfig.searchQueryParam = body.searchQueryParam.trim();
     }
+    if (body.searchHttpMethod === 'POST' || body.searchHttpMethod === 'GET') {
+      runtimeApiConfig.searchHttpMethod = body.searchHttpMethod;
+    }
+    if (typeof body.searchBodyTemplate === 'string') {
+      runtimeApiConfig.searchBodyTemplate = body.searchBodyTemplate.slice(0, 1000);
+    }
+    responseCache.clear();
     res.json({ ok: true, endpointConfig: runtimeApiConfig });
   });
 
@@ -540,35 +705,54 @@ async function startServer() {
       return;
     }
 
-    const { testPath, queryParamName, queryParamValue } = req.body as {
+    const { testPath, httpMethod, queryParamName, queryParamValue, bodyTemplate } = req.body as {
       testPath?: string;
+      httpMethod?: 'GET' | 'POST';
       queryParamName?: string;
       queryParamValue?: string;
+      bodyTemplate?: string;
     };
 
     const safePath = sanitizeRelativeApiPath(testPath || cfg.searchPath);
     if (!safePath) {
       res.status(400).json({
         code: 'INVALID_PATH',
-        error: 'Provide a valid relative Search Endpoint Path starting with "/" (e.g., /shows/search/title).',
+        error: 'Provide a valid relative Search Endpoint Path starting with "/" (e.g., /search/ or /channel/videos/).',
       });
       return;
     }
 
+    const method = (httpMethod || cfg.searchHttpMethod) === 'POST' ? 'POST' : 'GET';
     const url = new URL(`https://${rapidHost}${safePath}`);
-    if (queryParamName && /^[a-zA-Z0-9_]{1,40}$/.test(queryParamName) && queryParamValue) {
+    const headers: Record<string, string> = {
+      'x-rapidapi-key': rapidKey,
+      'x-rapidapi-host': rapidHost,
+      Accept: 'application/json',
+    };
+    const fetchInit: RequestInit = { method, headers };
+
+    if (method === 'POST') {
+      const tpl = (typeof bodyTemplate === 'string' ? bodyTemplate : cfg.searchBodyTemplate).trim();
+      const escapedVal = JSON.stringify(queryParamValue || '').slice(1, -1);
+      const rendered = tpl ? tpl.split('{{query}}').join(escapedVal) : JSON.stringify({ [queryParamName || 'q']: queryParamValue || '' });
+      try {
+        const parsedBody = JSON.parse(rendered);
+        headers['Content-Type'] = 'application/json';
+        fetchInit.body = JSON.stringify(parsedBody);
+      } catch {
+        res.status(400).json({
+          code: 'INVALID_JSON_BODY',
+          error: 'POST JSON Body Template is not valid JSON. Check syntax and quotes.',
+        });
+        return;
+      }
+    } else if (queryParamName && /^[a-zA-Z0-9_]{1,40}$/.test(queryParamName) && queryParamValue) {
       url.searchParams.set(queryParamName, queryParamValue);
     }
 
     const startedAt = Date.now();
     try {
-      const upstream = await fetchWithRetry(url.toString(), {
-        headers: {
-          'x-rapidapi-key': rapidKey,
-          'x-rapidapi-host': rapidHost,
-          Accept: 'application/json',
-        },
-      });
+      const upstream = await fetchWithRetry(url.toString(), fetchInit);
       const latencyMs = Date.now() - startedAt;
       const text = await upstream.text();
       let parsed: unknown = text;
@@ -578,10 +762,11 @@ async function startServer() {
         // leave as text preview
       }
 
+      const endpointWithQuery = `${method} ${url.pathname}${url.search}`;
       recordApiLog({
         id: `${Date.now()}`,
         timestamp: new Date().toISOString(),
-        endpoint: safePath,
+        endpoint: endpointWithQuery,
         provider: rapidHost,
         status: upstream.status,
         latencyMs,
@@ -594,9 +779,13 @@ async function startServer() {
         status: upstream.status,
         latencyMs,
         host: rapidHost,
-        endpoint: safePath,
+        method,
+        endpoint: endpointWithQuery,
         normalizedPreview: upstream.ok
-          ? extractResultArray(parsed).slice(0, 3).map((i) => normalizeUpstreamItem(i, rapidHost))
+          ? extractResultArray(parsed)
+              .map((i) => normalizeUpstreamItem(i, rapidHost))
+              .filter((x): x is NonNullable<typeof x> => Boolean(x))
+              .slice(0, 3)
           : [],
         rawSample: parsed,
       });
@@ -605,7 +794,7 @@ async function startServer() {
       recordApiLog({
         id: `${Date.now()}`,
         timestamp: new Date().toISOString(),
-        endpoint: safePath,
+        endpoint: `${method} ${safePath}`,
         provider: rapidHost,
         status: 502,
         latencyMs,
@@ -661,7 +850,11 @@ async function startServer() {
     }
 
     const useRapidApi = (provider === 'rapidapi' || provider === 'auto') && rapidReady;
-    const cacheKey = `${useRapidApi ? 'rapidapi' : 'tmdb'}:search:${type}:${cleanQuery.toLowerCase()}`;
+    const cacheKey = `${
+      useRapidApi
+        ? `rapidapi:${rapidHost}:${cfg.searchHttpMethod}:${cfg.searchPath}:${cfg.searchQueryParam}:${cfg.searchBodyTemplate}`
+        : 'tmdb'
+    }:search:${type}:${cleanQuery.toLowerCase()}`;
     const cached = responseCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       recordApiLog({
@@ -685,16 +878,35 @@ async function startServer() {
           res.status(400).json({ error: 'Configured RapidAPI searchPath is invalid.' });
           return;
         }
+        const method = cfg.searchHttpMethod === 'POST' ? 'POST' : 'GET';
         const url = new URL(`https://${rapidHost}${searchPath}`);
-        url.searchParams.set(cfg.searchQueryParam || 'query', cleanQuery);
+        const headers: Record<string, string> = {
+          'x-rapidapi-key': rapidKey,
+          'x-rapidapi-host': rapidHost,
+          Accept: 'application/json',
+        };
+        const fetchInit: RequestInit = { method, headers };
 
-        const upstream = await fetchWithRetry(url.toString(), {
-          headers: {
-            'x-rapidapi-key': rapidKey,
-            'x-rapidapi-host': rapidHost,
-            Accept: 'application/json',
-          },
-        });
+        if (method === 'POST') {
+          const tpl = cfg.searchBodyTemplate.trim();
+          const escapedVal = JSON.stringify(cleanQuery).slice(1, -1);
+          const rendered = tpl
+            ? tpl.split('{{query}}').join(escapedVal)
+            : JSON.stringify({ [cfg.searchQueryParam || 'q']: cleanQuery });
+          try {
+            const parsedBody = JSON.parse(rendered);
+            headers['Content-Type'] = 'application/json';
+            fetchInit.body = JSON.stringify(parsedBody);
+          } catch {
+            res.status(400).json({ error: 'Configured POST JSON Body Template is invalid JSON.' });
+            return;
+          }
+        } else {
+          url.searchParams.set(cfg.searchQueryParam || 'query', cleanQuery);
+        }
+
+        const endpointUsed = `${method} ${url.pathname}${url.search}`;
+        const upstream = await fetchWithRetry(url.toString(), fetchInit);
 
         const latencyMs = Date.now() - startedAt;
         if (!upstream.ok) {
@@ -702,7 +914,7 @@ async function startServer() {
           recordApiLog({
             id: `${Date.now()}`,
             timestamp: new Date().toISOString(),
-            endpoint: searchPath,
+            endpoint: endpointUsed,
             provider: rapidHost,
             status: upstream.status,
             latencyMs,
@@ -718,19 +930,38 @@ async function startServer() {
 
         const rawJson = await upstream.json();
         const rawList = extractResultArray(rawJson);
-        const items = rawList.slice(0, 24).map((item) => normalizeUpstreamItem(item, rapidHost));
+        const items = rawList
+          .map((item) => normalizeUpstreamItem(item, rapidHost))
+          .filter(
+            (item): item is NonNullable<typeof item> =>
+              Boolean(item && (item.externalId || item.title !== 'Untitled'))
+          )
+          .slice(0, 24);
+
+        let metadataOnlyNotice: string | undefined;
+        if (
+          items.length === 0 &&
+          searchPath.includes('/channel/') &&
+          !cleanQuery.startsWith('UC')
+        ) {
+          metadataOnlyNotice =
+            'POST /channel/videos/ expects a YouTube Channel ID (starting with "UC..."). Switch to GET /search/ (param: q) in API Diagnostics to search by movie or video title.';
+        }
 
         const payload = {
           provider: rapidHost,
-          endpointUsed: searchPath,
+          endpointUsed,
           results: items,
           rawCount: items.length,
+          ...(metadataOnlyNotice ? { metadataOnlyNotice } : {}),
         };
-        responseCache.set(cacheKey, { data: payload, expiresAt: Date.now() + CACHE_TTL_MS });
+        if (items.length > 0) {
+          responseCache.set(cacheKey, { data: payload, expiresAt: Date.now() + CACHE_TTL_MS });
+        }
         recordApiLog({
           id: `${Date.now()}`,
           timestamp: new Date().toISOString(),
-          endpoint: searchPath,
+          endpoint: endpointUsed,
           provider: rapidHost,
           status: 200,
           latencyMs,
@@ -894,6 +1125,9 @@ async function startServer() {
     }
 
     const url = new URL(`https://${rapidHost}${resolvedPath}`);
+    if (!template.includes('{id}') && typeof targetId === 'string' && targetId.trim() && !params.id) {
+      url.searchParams.set('id', targetId.trim());
+    }
     for (const [k, v] of Object.entries(params)) {
       if (/^[a-zA-Z0-9_]{1,40}$/.test(k) && typeof v === 'string' && v.length <= 120) {
         url.searchParams.set(k, v);

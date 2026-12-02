@@ -4,5 +4,6 @@ export const XTRIO_ASSETS = {
   posterOrbital: '/src/assets/images/poster_orbital_horizon_1796179583680.jpg',
   posterCrimson: '/src/assets/images/poster_crimson_protocol_1796179584345.jpg',
   posterDeepCurrent: '/src/assets/images/poster_deep_current_1796179585880.jpg',
-  emblemAvatar: '/src/assets/images/avatar_xtrio_emblem_1796179584002.jpg',
+  appLogo: '/src/assets/images/xtrio_app_logo_1796186230451.jpg',
+  emblemAvatar: '/src/assets/images/xtrio_app_logo_1796186230451.jpg',
 } as const;

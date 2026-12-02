@@ -44,6 +44,8 @@ export interface ApiStatusResponse {
     episodesPath: string;
     sourcesPath: string;
     searchQueryParam: string;
+    searchHttpMethod: 'GET' | 'POST';
+    searchBodyTemplate: string;
   };
   cacheEntries: number;
   activeRateLimitBuckets: number;
@@ -77,6 +79,8 @@ export async function syncServerApiConfig(config: {
   episodesPath?: string;
   sourcesPath?: string;
   searchQueryParam?: string;
+  searchHttpMethod?: 'GET' | 'POST';
+  searchBodyTemplate?: string;
 }): Promise<void> {
   const headers = await getAuthHeaders();
   const res = await fetch('/api/admin/api-config', {
@@ -96,6 +100,7 @@ export interface TestRapidApiResponse {
   latencyMs?: number;
   host?: string;
   endpoint?: string;
+  method?: 'GET' | 'POST';
   normalizedPreview?: RapidApiSearchResult[];
   rawSample?: unknown;
   error?: string;
@@ -103,8 +108,10 @@ export interface TestRapidApiResponse {
 
 export async function testRapidApiEndpoint(params: {
   testPath?: string;
+  httpMethod?: 'GET' | 'POST';
   queryParamName?: string;
   queryParamValue?: string;
+  bodyTemplate?: string;
 }): Promise<TestRapidApiResponse> {
   const headers = await getAuthHeaders();
   const res = await fetch('/api/rapidapi/test', {
@@ -144,7 +151,9 @@ export async function searchRapidApi(
     code?: string;
   };
   if (!res.ok) {
-    throw new Error(data.error || `Search failed (HTTP ${res.status})`);
+    const err = new Error(data.error || `Search failed (HTTP ${res.status})`);
+    (err as Error & { code?: string }).code = data.code;
+    throw err;
   }
   return data;
 }

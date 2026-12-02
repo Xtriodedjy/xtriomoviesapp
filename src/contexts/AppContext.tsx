@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef, useMemo } from 'react';
 import {
   onAuthStateChanged,
   signInWithPopup,
@@ -33,6 +33,7 @@ import {
   testConnection,
 } from '../lib/firebase';
 import { fetchMembershipStatus } from '../lib/api';
+import { XTRIO_ASSETS } from '../constants/assets';
 import type {
   CategoryDoc,
   EpisodeDoc,
@@ -57,6 +58,9 @@ interface AppContextValue {
   watchHistory: WatchHistoryDoc[];
   favorites: FavoriteDoc[];
   notifications: NotificationDoc[];
+  unreadNotificationCount: number;
+  liveNotification: NotificationDoc | null;
+  dismissLiveNotification: () => void;
   homepageSettings: HomepageSettingsDoc | null;
   catalogLoading: boolean;
   signInWithGoogle: () => Promise<void>;
@@ -80,6 +84,7 @@ interface AppContextValue {
     durationSeconds: number;
   }) => Promise<void>;
   markNotificationRead: (notifId: string) => Promise<void>;
+  markAllNotificationsRead: () => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -99,7 +104,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const [watchHistory, setWatchHistory] = useState<WatchHistoryDoc[]>([]);
   const [favorites, setFavorites] = useState<FavoriteDoc[]>([]);
-  const [notifications, setNotifications] = useState<NotificationDoc[]>([]);
+  const [rawNotifications, setRawNotifications] = useState<NotificationDoc[]>([]);
+  const [readBroadcastIds, setReadBroadcastIds] = useState<string[]>([]);
+  const [liveNotification, setLiveNotification] = useState<NotificationDoc | null>(null);
+  const initialNotifsLoadedRef = useRef(false);
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     void testConnection();
@@ -266,12 +275,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setIsAdmin(false);
         setWatchHistory([]);
         setFavorites([]);
-        setNotifications([]);
+        setRawNotifications([]);
+        setReadBroadcastIds([]);
+        setLiveNotification(null);
+        initialNotifsLoadedRef.current = false;
+        seenNotifIdsRef.current = new Set();
         setAuthReady(true);
         return;
       }
 
       try {
+        try {
+          const saved = window.localStorage.getItem(`xtrio_read_notifs_${user.uid}`);
+          const parsed = saved ? JSON.parse(saved) : [];
+          setReadBroadcastIds(Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : []);
+        } catch {
+          setReadBroadcastIds([]);
+        }
+        initialNotifsLoadedRef.current = false;
+        seenNotifIdsRef.current = new Set();
+
         const ensured = await ensureUserProfile(user);
         setProfile(ensured);
         await checkAdminRole(user, ensured);
@@ -305,10 +328,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         unsubNotifs = onSnapshot(
           query(collection(db, 'notifications'), where('targetUid', 'in', [user.uid, 'all'])),
           (snap) => {
-            setNotifications(snap.docs.map((d) => d.data() as NotificationDoc));
+            const list = snap.docs.map((d) => d.data() as NotificationDoc);
+            setRawNotifications(list);
+
+            if (!initialNotifsLoadedRef.current) {
+              initialNotifsLoadedRef.current = true;
+              seenNotifIdsRef.current = new Set(list.map((n) => n.notifId));
+            } else {
+              let newestIncoming: NotificationDoc | null = null;
+              for (const n of list) {
+                if (!seenNotifIdsRef.current.has(n.notifId)) {
+                  seenNotifIdsRef.current.add(n.notifId);
+                  if (!n.read) {
+                    newestIncoming = n;
+                  }
+                }
+              }
+              if (newestIncoming) {
+                setLiveNotification(newestIncoming);
+                if (
+                  typeof window !== 'undefined' &&
+                  'Notification' in window &&
+                  window.Notification.permission === 'granted'
+                ) {
+                  try {
+                    new window.Notification(newestIncoming.title, {
+                      body: newestIncoming.message,
+                      icon: XTRIO_ASSETS.appLogo,
+                    });
+                  } catch {
+                    // Ignore browser notification errors in restricted iframes
+                  }
+                }
+              }
+            }
           },
           () => {
-            setNotifications([]);
+            setRawNotifications([]);
           }
         );
       } catch (e) {
@@ -425,16 +481,89 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const getTimestampMs = (ts: unknown): number => {
+    if (!ts) return Date.now();
+    if (typeof ts === 'object' && ts !== null) {
+      const rec = ts as { toMillis?: () => number; seconds?: number };
+      if (typeof rec.toMillis === 'function') return rec.toMillis();
+      if (typeof rec.seconds === 'number') return rec.seconds * 1000;
+    }
+    return Date.now();
+  };
+
+  const notifications = useMemo(() => {
+    const readSet = new Set(readBroadcastIds);
+    return rawNotifications
+      .map((n) => ({
+        ...n,
+        read: n.read || (n.targetUid === 'all' && readSet.has(n.notifId)),
+      }))
+      .sort((a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt));
+  }, [rawNotifications, readBroadcastIds]);
+
+  const unreadNotificationCount = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
+
+  const persistReadBroadcastIds = useCallback(
+    (uid: string, ids: string[]) => {
+      try {
+        window.localStorage.setItem(`xtrio_read_notifs_${uid}`, JSON.stringify(ids.slice(-200)));
+      } catch {
+        // Ignore storage quota errors
+      }
+    },
+    []
+  );
+
   const markNotificationRead = async (notifId: string) => {
     if (!firebaseUser) return;
     const target = notifications.find((n) => n.notifId === notifId);
-    if (!target || target.targetUid === 'all') return;
+    if (!target || target.read) return;
+    if (target.targetUid === 'all') {
+      setReadBroadcastIds((prev) => {
+        if (prev.includes(notifId)) return prev;
+        const next = [...prev, notifId];
+        persistReadBroadcastIds(firebaseUser.uid, next);
+        return next;
+      });
+      return;
+    }
     try {
       await updateDoc(doc(db, 'notifications', notifId), { read: true });
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `notifications/${notifId}`);
     }
   };
+
+  const markAllNotificationsRead = async () => {
+    if (!firebaseUser) return;
+    const unread = notifications.filter((n) => !n.read);
+    if (unread.length === 0) return;
+
+    const broadcastIds = unread.filter((n) => n.targetUid === 'all').map((n) => n.notifId);
+    if (broadcastIds.length > 0) {
+      setReadBroadcastIds((prev) => {
+        const next = Array.from(new Set([...prev, ...broadcastIds]));
+        persistReadBroadcastIds(firebaseUser.uid, next);
+        return next;
+      });
+    }
+
+    const personalUnread = unread.filter((n) => n.targetUid === firebaseUser.uid);
+    await Promise.all(
+      personalUnread.map((n) =>
+        updateDoc(doc(db, 'notifications', n.notifId), { read: true }).catch((err) => {
+          handleFirestoreError(err, OperationType.UPDATE, `notifications/${n.notifId}`);
+        })
+      )
+    );
+  };
+
+  const dismissLiveNotification = useCallback(() => {
+    setLiveNotification(null);
+  }, []);
 
   return (
     <AppContext.Provider
@@ -450,6 +579,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         watchHistory,
         favorites,
         notifications,
+        unreadNotificationCount,
+        liveNotification,
+        dismissLiveNotification,
         homepageSettings,
         catalogLoading,
         signInWithGoogle,
@@ -460,6 +592,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toggleFavorite,
         saveWatchProgress,
         markNotificationRead,
+        markAllNotificationsRead,
       }}
     >
       {children}

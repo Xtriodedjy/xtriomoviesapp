@@ -9,6 +9,7 @@ interface MediaDetailModalProps {
   onPlayMovie: (movie: MovieDoc) => void;
   onPlayEpisode: (episode: EpisodeDoc, series: SeriesDoc) => void;
   onUpgradePrompt: () => void;
+  phoneView?: boolean;
 }
 
 export function MediaDetailModal({
@@ -17,6 +18,7 @@ export function MediaDetailModal({
   onPlayMovie,
   onPlayEpisode,
   onUpgradePrompt,
+  phoneView = false,
 }: MediaDetailModalProps) {
   const { firebaseUser, profile, isAdmin, episodes, favorites, toggleFavorite } = useApp();
   const [selectedSeason, setSelectedSeason] = useState(1);
@@ -53,8 +55,16 @@ export function MediaDetailModal({
   const seasonEpisodes = seriesEpisodes.filter((e) => e.seasonNumber === selectedSeason);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-      <div className="relative w-full max-w-3xl bg-[#111115] border border-white/10 rounded-xl overflow-hidden my-8">
+    <div
+      className={`fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center overflow-y-auto ${
+        phoneView ? 'p-2' : 'p-2 sm:p-4'
+      }`}
+    >
+      <div
+        className={`relative w-full bg-[#111115] border border-white/10 rounded-xl overflow-hidden ${
+          phoneView ? 'max-w-[410px] my-3' : 'max-w-3xl my-4 sm:my-8'
+        }`}
+      >
         <button
           onClick={onClose}
           aria-label="Close details"
@@ -106,7 +116,7 @@ export function MediaDetailModal({
           </div>
         </div>
 
-        <div className="p-6 space-y-6">
+        <div className={phoneView ? 'p-4 space-y-4' : 'p-4 sm:p-6 space-y-5 sm:space-y-6'}>
           {/* Primary Actions */}
           <div className="flex flex-wrap items-center gap-3">
             {isMovie && (
@@ -178,20 +188,15 @@ export function MediaDetailModal({
                 Genres: {genres.join(' · ')}
               </p>
             )}
-            {item.data.metadataProvider && (
-              <p className="text-xs text-zinc-500 mt-1">
-                Metadata source: {item.data.metadataProvider}
-              </p>
-            )}
           </div>
 
           {/* Series Episodes */}
           {!isMovie && (
             <div className="pt-4 border-t border-white/10">
-              <div className="flex items-center justify-between mb-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                 <h3 className="text-base font-bold text-white">Episodes</h3>
                 {availableSeasons.length > 0 && (
-                  <div className="flex items-center gap-1 p-1 bg-[#08080A] rounded-lg border border-white/10">
+                  <div className="flex flex-wrap items-center gap-1 p-1 bg-[#08080A] rounded-lg border border-white/10">
                     {availableSeasons.map((season) => (
                       <button
                         key={season}

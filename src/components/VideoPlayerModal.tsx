@@ -24,6 +24,7 @@ interface VideoPlayerModalProps {
   title: string;
   posterUrl: string;
   onClose: () => void;
+  phoneView?: boolean;
 }
 
 function isSafeHttpUrl(raw: string): boolean {
@@ -52,6 +53,7 @@ export function VideoPlayerModal({
   title,
   posterUrl,
   onClose,
+  phoneView = false,
 }: VideoPlayerModalProps) {
   const { watchHistory, saveWatchProgress } = useApp();
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -236,7 +238,9 @@ export function VideoPlayerModal({
   return (
     <div
       ref={containerRef}
-      className="fixed inset-0 z-50 bg-black flex flex-col justify-between select-none"
+      className={`fixed inset-0 z-50 bg-black flex flex-col justify-between select-none ${
+        phoneView ? 'max-w-[430px] mx-auto border-x border-white/15' : ''
+      }`}
     >
       {/* Top Player Bar */}
       <div className="relative z-20 flex items-center justify-between px-4 sm:px-8 py-4 bg-gradient-to-b from-black/90 to-transparent">
@@ -313,6 +317,7 @@ export function VideoPlayerModal({
           <iframe
             src={activeSource.sourceUrl}
             title={title}
+            allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
             allowFullScreen
             sandbox="allow-scripts allow-same-origin allow-presentation"
             className="w-full h-full border-0"

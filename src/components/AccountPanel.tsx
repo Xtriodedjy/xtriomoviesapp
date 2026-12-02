@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
-import { Bell, CheckCircle2, Clock, Crown, LogOut, ShieldCheck, User as UserIcon } from 'lucide-react';
+import { Bell, CheckCheck, CheckCircle2, Clock, Crown, LogOut, ShieldCheck, User as UserIcon } from 'lucide-react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { useApp } from '../contexts/AppContext';
 import { clampStr, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { XTRIO_ASSETS } from '../constants/assets';
+import { formatNotifTime, getNotifCategoryMeta } from './NotificationBell';
 
 export function AccountPanel() {
   const {
@@ -12,7 +13,9 @@ export function AccountPanel() {
     isAdmin,
     watchHistory,
     notifications,
+    unreadNotificationCount,
     markNotificationRead,
+    markAllNotificationsRead,
     logout,
     refreshProfile,
   } = useApp();
@@ -20,8 +23,21 @@ export function AccountPanel() {
   const [displayName, setDisplayName] = useState(profile?.displayName || '');
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState('');
+  const [browserPermission, setBrowserPermission] = useState<string>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? window.Notification.permission : 'unsupported'
+  );
 
   if (!firebaseUser || !profile) return null;
+
+  const handleEnableBrowserAlerts = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    try {
+      const perm = await window.Notification.requestPermission();
+      setBrowserPermission(perm);
+    } catch {
+      // Ignore permission request errors
+    }
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -164,32 +180,89 @@ export function AccountPanel() {
 
       {/* Notifications */}
       <section className="bg-[#111115] border border-white/10 rounded-xl p-6 space-y-4">
-        <h2 className="text-lg font-bold text-white flex items-center gap-2">
-          <Bell className="w-5 h-5 text-zinc-400" />
-          Notifications
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-lg font-bold text-white flex items-center gap-2">
+            <Bell className="w-5 h-5 text-[#E50914]" />
+            Notifications
+            {unreadNotificationCount > 0 && (
+              <span className="text-xs font-semibold text-[#E50914] tabular-nums">
+                ({unreadNotificationCount} unread)
+              </span>
+            )}
+          </h2>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {browserPermission === 'default' && (
+              <button
+                type="button"
+                onClick={() => void handleEnableBrowserAlerts()}
+                className="px-3 py-1.5 bg-[#18181D] hover:bg-[#222229] border border-white/10 text-xs text-zinc-200 rounded-lg cursor-pointer"
+              >
+                Enable Device Alerts
+              </button>
+            )}
+            {browserPermission === 'granted' && (
+              <span className="text-xs text-emerald-400">Device Alerts Active</span>
+            )}
+            {unreadNotificationCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void markAllNotificationsRead()}
+                className="px-3 py-1.5 bg-[#18181D] hover:bg-[#222229] border border-white/10 text-xs text-zinc-200 rounded-lg flex items-center gap-1.5 cursor-pointer"
+              >
+                <CheckCheck className="w-3.5 h-3.5" />
+                Mark all read
+              </button>
+            )}
+          </div>
+        </div>
 
         {notifications.length === 0 ? (
           <p className="text-sm text-zinc-500">No notifications at this time.</p>
         ) : (
           <div className="divide-y divide-white/10">
-            {notifications.map((n) => (
-              <div key={n.notifId} className="py-3 flex items-start justify-between gap-4">
-                <div>
-                  <p className="text-sm font-semibold text-white">{n.title}</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">{n.message}</p>
-                  <p className="text-xs text-zinc-500 mt-1">{n.category}</p>
+            {notifications.map((n) => {
+              const meta = getNotifCategoryMeta(n.category);
+              const Icon = meta.Icon;
+              return (
+                <div
+                  key={n.notifId}
+                  className={`py-3.5 flex items-start justify-between gap-4 ${
+                    n.read ? 'opacity-80' : ''
+                  }`}
+                >
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div className="mt-0.5 p-2 rounded-lg bg-[#18181D] border border-white/10 shrink-0">
+                      <Icon className={`w-4 h-4 ${meta.accent}`} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                          {meta.label}
+                        </span>
+                        <span className="text-[11px] text-zinc-500 tabular-nums">
+                          {formatNotifTime(n.createdAt)}
+                        </span>
+                        {!n.read && (
+                          <span className="w-2 h-2 rounded-full bg-[#E50914]" aria-label="Unread" />
+                        )}
+                      </div>
+                      <p className="text-sm font-semibold text-white mt-0.5">{n.title}</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">{n.message}</p>
+                    </div>
+                  </div>
+                  {!n.read && (
+                    <button
+                      type="button"
+                      onClick={() => void markNotificationRead(n.notifId)}
+                      className="px-3 py-1 bg-[#18181D] hover:bg-[#222229] border border-white/10 text-xs text-zinc-200 rounded-md shrink-0 cursor-pointer"
+                    >
+                      Mark Read
+                    </button>
+                  )}
                 </div>
-                {!n.read && n.targetUid !== 'all' && (
-                  <button
-                    onClick={() => void markNotificationRead(n.notifId)}
-                    className="px-3 py-1 bg-[#18181D] hover:bg-[#222229] text-xs text-zinc-300 rounded-md shrink-0 cursor-pointer"
-                  >
-                    Mark Read
-                  </button>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
